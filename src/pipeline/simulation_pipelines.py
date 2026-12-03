@@ -27,6 +27,7 @@ class pipeline_simulation:
         self.noise = NoiseSimulator(config)
         self.comp_sep = ComponentSeparation(config)
 
+
     def obs_maps(self, cls, sim, save, overwrite, output_prod = None,  mask_tag= str | None, return_cmb=False, return_fgds=False, return_noise=False):
         """ 
         Retorna los mapas observados TQU de una realización
@@ -108,3 +109,66 @@ class pipeline_simulation:
 
 
         return data1
+
+
+    def generate_observed_maps(self, cls, sim, save, overwrite, mask = np.ndarray | None, deconvolve: bool = False):
+        """
+        Retorna mapas observados enmascarados T, Q y U. Para luego calcular los QE correspondientes.
+
+        Seguir pipeline de arXiv:2502.18790v3 
+        """
+
+        cfg = self.config
+
+        freqs = list(cfg.foreground.freq)
+        fwhm = cfg.cleaning.instrument.fwhm
+
+        nside = cfg.cmb.nside
+        lmax = cfg.cmb.lmax
+
+        cmb_alms = self.cmb.simulate_one(cls=cls, sim=sim)[:3] #guarda phi tambien con [:3] queda fuera
+
+        # Simula todas las configuraciones de foreground a toda frecuencia
+        foreground_alms = self.foreground.simulate_one(sim=sim,save=save,overwrite=overwrite) 
+
+        total = {}
+
+        for index, freq in enumerate(freqs):
+
+            fg_alms = foreground_alms[str(freq)] # por frecuencia
+
+            noise_alms = self.noise.simulate_one(sim=sim, frequency_ghz=freq, save=save, overwrite=overwrite) 
+
+            # Generate TQU maps at common resolution
+            obs_maps = self.comp_sep.observed_maps(cmb_alms=cmb_alms, foreground_alms=fg_alms, noise_alms=noise_alms, fwhm_arcmin=fwhm[index], nside= nside, lmax=lmax, deconvolve=deconvolve) #tuple[np.ndarray, np.ndarray, np.ndarray]
+
+            total[freq] = obs_maps.total
+
+            # Apply mask to T, Q and U
+            if mask is not None:
+                total[freq] *= mask[None, :]
+
+        return total
+
+
+
+
+
+### PIPELINE 1
+# Seguir el pipeline chino de Wang
+# mapas de LAT frecuencias 97 y 120 GHZ
+# REalizar mascara
+# calcular QE de ambos mapas 
+# recosntruir el espectro de ruido N0 y N1?
+# hacer la combinación de ambas reconstrucciones mediante pesos calculados con la matriz de covarianza
+# Esto combianrlo con lo de RAQUEL para tener resultados
+
+### PIPELINE 2 
+# hacer lo que tenia pensado con separacion de componentes pero arreglar el calculo del espectro residual de los mapas residuales, hacer promedio o quizas mediante el espectro inicial.
+
+
+### PIPELINE 3
+# lo que hace ACT aunque es mas dificil de seguir por los distintos mapas de arreglo frecuencia quizas ocupar herramientas de generación de mapas mas completas en vez de hacerlas por mi cuenta.
+
+### PIPELINE 4?
+# 

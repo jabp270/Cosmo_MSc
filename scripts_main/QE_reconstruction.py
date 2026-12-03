@@ -358,8 +358,8 @@ def test_2() -> None:
 
     print("[OK] Lensing reconstruction completed")
 
-if __name__ == "__main__":
-    test_2()
+# if __name__ == "__main__":
+#     test_2()
 
 
 
@@ -370,12 +370,10 @@ if __name__ == "__main__":
 ##########################################
 
 
-
-
 def main() -> None:
 
     # Path after component separation 
-    maps_cs_dir = Path("outputs_main/products/component_separation/my_mask_a5.0deg/ilc_pixel_bias0.0_Bpurify/cmb_reconstruction")
+    maps_cs_dir = Path("outputs_main/products/component_separation/my_mask_a5.0deg/ilc_pixel_bias0.0_Binpainting/cmb_reconstruction")
 
     # Path fiducial Cl's
     fid_cl_dir = Path("outputs_main/simulations/cmb/cls/r_0.00000/lmax_3000.npz")
@@ -392,7 +390,7 @@ def main() -> None:
         start_sim=1,
 
         fwhm_out = 7.4,
-        Folder_name="My_mask_ILC_reconstruction"
+        Folder_name="My_mask_ILC_2000_reconstruction"
     )
 
     config = Config(
@@ -423,8 +421,6 @@ def main() -> None:
         m = hp.read_map(path, field=(0,1,2))  # (3, npix) TEB maps
         return m    
 
-
-
     Cl_BB_del_all = []
     Cl_BB_before_all = []
     Cl_BB_temp_all = []
@@ -438,13 +434,12 @@ def main() -> None:
 
 
         # Noise spectra (Here we can include a effective noise spectra)
-        nl_signal = None 
+        noise_map = load_cs_maps(name="noise_residuals", sim=sim)
+        nl_signal = hp.anafast(noise_map, lmax=lensing_settings.lmax, pol=False)
 
         # Instancia de Wieneer filter
         #filter = filter.harmonic_filters()
 
-        #######################################################
-        # ESTO ES TEMPORAL HASTA SABER BIEN QUE PONER EN RESIDUAL_NL #####
         # Crear los filtros vacíos
         CI_T = np.zeros(lensing_settings.lmax + 1)
         CI_E = np.zeros(lensing_settings.lmax + 1)
@@ -453,14 +448,12 @@ def main() -> None:
         # Rango de multipolos que usaremos
         for ell in range(lensing_settings.rlmin, lensing_settings.rlmax + 1):
 
-            CI_T[ell] = 1.0 / cl_fid[ell, 0]   # TT
-            CI_E[ell] = 1.0 / cl_fid[ell, 1]   # EE
-            CI_B[ell] = 1.0 / cl_fid[ell, 2]   # BB
+            CI_T[ell] = 1.0 / (cl_fid[ell, 0] + nl_signal[0, ell])  # TT
+            CI_E[ell] = 1.0 / (cl_fid[ell, 1] + nl_signal[1, ell])  # EE
+            CI_B[ell] = 1.0 / (cl_fid[ell, 2] + nl_signal[2, ell])  # BB
 
         # Juntar los tres filtros
         CI_filt = [CI_T, CI_E, CI_B]
-
-        ########################################################
 
         # Cinverse filter
         # CI_filt = filter.harmonic_filters(signal_cl= cl_fid, residual_nl=nl_signal)["Cinv"]
@@ -472,11 +465,11 @@ def main() -> None:
         alm_CI = filter.apply_harmonic(alms=alm_obs, transfer=CI_filt)
 
         # OCUPAR fc EN OC ES PROVISIONAL DEBEMOS CONOCER EL N_l
-        reconstruction = lensing.QE_reconstruct_one(FC=FC, OC=FC, alms_CI=alm_CI)
+        reconstruction = lensing.QE_reconstruct_one(FC=FC, OC=Cl_obs[:, :rlmax+1], alms_CI=alm_CI)
 
         lensing.save_reconstruction(rec=reconstruction, sim=sim)
 
         # B_temp, B_del = lensing.delens_one(almB=alm_obs[2], almE=alm_obs[1], phi_alm=reconstruction["glm"].get("MV"), save=True, sim=sim)
 
-# if __name__ == "__main__":
-#     main()
+if __name__ == "__main__":
+    main()

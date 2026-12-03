@@ -57,16 +57,17 @@ class ComponentSeparation:
         foreground_alms: tuple[np.ndarray, np.ndarray, np.ndarray],
         noise_alms: tuple[np.ndarray, np.ndarray, np.ndarray],
         fwhm_arcmin: float,
-        fwhm_out: float,
         nside: int,
         lmax: int,
+        fwhm_out: float | None = None,
         apply_pixel_window: bool = True,
         return_cmb: bool = False,
         return_fgds: bool = False,
         return_noise: bool = False,
+        deconvolve: bool = False,
     ) -> SimpleNamespace:
         """
-        Generate observed T, Q, U maps at common resolution from input T, E, B alms.
+        Generate observed TQU maps at common resolution or deconvolved from the instrumental beam and pixel window.
         """
 
         # Generate observed alms at instrumental resolution
@@ -80,16 +81,29 @@ class ComponentSeparation:
             apply_pixel_window=apply_pixel_window,
         )
 
-        # Bring observed alms to common resolution
-        common = self.bring_to_common_resolution(
-            data=observed,
-            fwhm_in_arcmin=fwhm_arcmin,
-            fwhm_out_arcmin=fwhm_out,
-            lmax=lmax,
-        )
+        if deconvolve:
+
+            # Deconvolve native instrumental beam
+            total_alms = self.deconvolve_alms(
+                data=observed,
+                fwhm_arcmin=fwhm_arcmin,
+                nside=nside,
+                lmax=lmax,
+                apply_pixel_window=apply_pixel_window,
+            )
+
+        else:
+
+            # Bring observed alms to common resolution
+            total_alms = self.bring_to_common_resolution(
+                data=observed,
+                fwhm_in_arcmin=fwhm_arcmin,
+                fwhm_out_arcmin=fwhm_out,
+                lmax=lmax,
+            )
 
         # Convert common-resolution TEB alms to TQU maps
-        output = {"total": hp.alm2map(common.total, nside=nside, lmax=lmax,pol=True)}
+        output = {"total": hp.alm2map(total_alms.total, nside=nside, lmax=lmax,pol=True)}
 
         if return_cmb:
             output["cmb"] = hp.alm2map(cmb_alms,nside=nside,lmax=lmax,pol=True)
@@ -197,6 +211,43 @@ class ComponentSeparation:
                 )
 
     @staticmethod
+    def deconvolve_alms(
+        data: SimpleNamespace,
+        fwhm_arcmin: float,
+        nside: int,
+        lmax: int,
+        apply_pixel_window: bool = True,
+    ) -> SimpleNamespace:
+        """
+        Deconvolve the instrumental beam and pixel window
+        from observed TEB alms.
+        """
+
+        # Healpy expects FWHM in radians.
+        fwhm_rad = fwhm_arcmin *np.pi / (180 * 60) 
+
+        # Instrumental beam: T, E, B
+        beam = hp.gauss_beam(fwhm=fwhm_rad, lmax=lmax, pol=True)[:, :3].T #(3, lmax + 1)
+
+        # Include pixel window
+        if apply_pixel_window:
+
+            pix_T, pix_P = hp.pixwin(nside=nside, lmax=lmax, pol=True)
+
+            beam *= np.array([pix_T,pix_P,pix_P])
+
+        # Inverse transfer function
+        transfer = np.zeros_like(beam)
+
+        np.divide(1.0, beam, out=transfer, where=(beam > 0) & np.isfinite(beam))
+
+        return SimpleNamespace(
+            total=(
+                hp.almxfl(data.total[0], transfer[0]),
+                hp.almxfl(data.total[1], transfer[1]),
+                hp.almxfl(data.total[2], transfer[2])))
+    
+    @staticmethod
     def bring_to_common_resolution(
         data: SimpleNamespace,
         fwhm_in_arcmin: float,
@@ -227,6 +278,8 @@ class ComponentSeparation:
                 hp.almxfl(data.total[0], transfer_T),
                 hp.almxfl(data.total[1], transfer_E),
                 hp.almxfl(data.total[2], transfer_B)))
+
+
 
     def load_one_simulation(
         self,

@@ -69,9 +69,9 @@ class CmbLensing():
         Ag, Ac, Wg, Wc = self.compute_normalizations(FC,OC)
 
         # Convert Healpy to Healpix the (lmax+1, lmax+1) ['l,m'] layout and truncate to rlmax.
-        T = cs_utils.lm_healpy2healpix(alms_CI[0], lmax=cfg.lmax)
-        E = cs_utils.lm_healpy2healpix(alms_CI[1], lmax=cfg.lmax)
-        B = cs_utils.lm_healpy2healpix(alms_CI[2], lmax=cfg.lmax)
+        T = cs_utils.lm_healpy2healpix(alms_CI[0], lmax=cfg.rlmax)
+        E = cs_utils.lm_healpy2healpix(alms_CI[1], lmax=cfg.rlmax)
+        B = cs_utils.lm_healpy2healpix(alms_CI[2], lmax=cfg.rlmax)
 
         glm = {}
         clm = {}
@@ -140,17 +140,17 @@ class CmbLensing():
         self,
         rec: dict[str, np.ndarray],
         sim: int,
+        freq: int | None = None,
     ):
         """Save the lensing reconstruction"""
 
         cfg = self.config
 
-        out_dir = self.paths.cmb_lensing_dir(
-                    estimator= cfg.Folder_name,
-                    create_dir= True,
-                )
+        out_dir = self.paths.cmb_lensing_dir(estimator= cfg.Folder_name, create_dir= True)
+
+        suffix = f"_{sim}_freq_{freq}" if freq is not None else f"_{sim}"
         
-        pot_path = out_dir / f"potential_{sim}.npz"
+        pot_path = out_dir / f"potential{suffix}.npz"
         glm = rec["glm"]
         np.savez_compressed(
             pot_path,
@@ -162,7 +162,7 @@ class CmbLensing():
             glmMV=glm.get("MV"),
         )
 
-        curl_path = out_dir / f"curl_{sim}.npz"
+        curl_path = out_dir / f"curl{suffix}.npz"
         clm = rec["clm"]
         np.savez_compressed(
             curl_path,
@@ -174,7 +174,7 @@ class CmbLensing():
             clmMV=clm.get("MV"),
         )
 
-        pot_norm_path = out_dir / f"potential_norm_{sim}.npz"
+        pot_norm_path = out_dir / f"potential_norm{suffix}.npz"
         Ag = rec["Ag"] 
         np.savez_compressed(
             pot_norm_path,
@@ -186,7 +186,7 @@ class CmbLensing():
             AgMV=Ag[5, :],
         )
 
-        curl_norm_path = out_dir / f"curl_norm_{sim}.npz"
+        curl_norm_path = out_dir / f"curl_norm{suffix}.npz"
         Ac = rec["Ac"] 
         np.savez_compressed(
             curl_norm_path,
@@ -200,9 +200,73 @@ class CmbLensing():
 
         return 
 
-    # ---------------------------------------------------------------
+    def save_multifrequency_reconstruction(
+        self,
+        glm_mv: np.ndarray,
+        sim: int,
+    ) -> None:
+        """
+        Save the multifrequency MV lensing reconstruction.
+        """
+
+        cfg = self.config
+
+        out_dir = self.paths.cmb_lensing_dir(estimator=cfg.Folder_name, create_dir=False)
+
+        pot_path = out_dir / f"potential_MV_multifreq_{sim}.npz"
+
+        np.savez_compressed(
+            pot_path,
+            glmMV=glm_mv
+        )
+
+        return 
+
+    @staticmethod
+    def combine_frequency_reconstructions(
+        glm: dict[int, np.ndarray],
+        N0: dict[int, np.ndarray],
+    ) -> np.ndarray:
+        """
+        Combine frequency-dependent lensing reconstructions
+        using inverse reconstruction noise weighting.
+
+        following Chen paper: 2502.18790v3 
+        """
+
+        freqs = list(glm.keys())
+
+        # Reconstruction noise per frequency
+        noise = np.array([N0[freq] for freq in freqs])
+
+        # Inverse noise
+        inv_noise = np.zeros_like(noise, dtype=np.float64)
+
+        np.divide(1.0, noise, out=inv_noise, where=(noise > 0) & np.isfinite(noise))
+
+        # Sum over frequencies, eq (38) denominator
+        inv_noise_sum = np.sum(inv_noise, axis=0)
+
+        # Normalized frequency weights
+        weights = np.zeros_like(inv_noise)
+
+        # weights eq (38)
+        np.divide(inv_noise, inv_noise_sum[None, :], out=weights, where=inv_noise_sum[None, :] > 0)
+
+        # MV reconstruction
+        glm_mv = np.zeros_like(glm[freqs[0]], dtype=np.complex128)
+
+        for i, freq in enumerate(freqs):
+            # combination
+            glm_mv += weights[i, :, None] * glm[freq]
+
+        return glm_mv
+
+
+
+    #---------------------------------------------------------------
     # Mean field (MF)
-    # ---------------------------------------------------------------  
+    #---------------------------------------------------------------  
 
 
     def QE_mv_mean_field_corrected(
@@ -428,7 +492,99 @@ class CmbLensing():
 
         return mean_field
 
+    def observed_mean_field(
+        self,
+        sim_pipe,
+        cls,
+        FC: np.ndarray,
+        mask: np.ndarray,
+        nsim: int,
+        start_sim: int,
+        normalize: bool = True,
+    ) -> dict:
+        """
+        Compute frequency-dependent lensing mean fields
+        using realistic observed map simulations.
 
+        Simulations include lensed CMB, foregrounds,
+        instrumental noise, beam and pixel window.
+
+        Observed spectra and inverse variance filters
+        are computed independently for each realization
+        and frequency.
+        """
+
+        cfg = self.config
+
+        rlmin = cfg.rlmin
+        rlmax = cfg.rlmax
+
+        freqs = list(self.cfg.foreground.freq)
+
+        mask = np.asarray(mask, dtype=np.float64)
+        
+        # Initialize mean field accumulation
+        mf_sum = {freq: {} for freq in freqs}
+
+        # Monte Carlo simulations
+        for sim in range(start_sim, start_sim + nsim):
+
+            # Generate full-sky deconvolved observed maps
+            obs_maps = sim_pipe.generate_observed_maps(cls=cls, sim=sim, save=False, overwrite=False, mask=None, deconvolve=True)
+
+            for freq in freqs:
+
+                # Observed deconvolved full-sky spectra
+                OC = hp.anafast(obs_maps[freq], lmax=rlmax, pol=True, nspec=4)
+
+                # Apply observation mask
+                obs_maps[freq] *= mask[None, :]
+
+                # Masked TQU -> TEB
+                alm_obs = hp.map2alm(obs_maps[freq], lmax=rlmax, pol=True, iter=3)
+
+                del obs_maps[freq]
+
+                # Inverse variance filters
+                CI_filt = np.zeros((3, rlmax + 1))
+
+                spectrum = OC[:3, rlmin:rlmax + 1]
+
+                np.divide(1.0, spectrum, out=CI_filt[:, rlmin:], where=(spectrum > 0) & np.isfinite(spectrum))
+
+                # Apply harmonic filtering
+                alm_CI = tuple(hp.almxfl(alm_obs[i], CI_filt[i]) for i in range(3))
+
+                del alm_obs
+
+                # Quadratic lensing reconstruction
+                rec = self.QE_reconstruct_one(FC=FC, OC=OC, alms_CI=alm_CI, normalize=normalize)
+
+                glm = rec["glm"]
+
+                # Initialize accumulation for each estimator
+                if not mf_sum[freq]:
+                    mf_sum[freq] = {q: np.zeros_like(alm, dtype=np.complex128) for q, alm in glm.items()}
+
+                # Accumulate mean field
+                for q, alm in glm.items():
+                    mf_sum[freq][q] += alm
+
+                del rec, glm, alm_CI
+
+                print(f"[Mean Field] Sim {sim - start_sim + 1}/{nsim} | {freq} GHz")
+
+            del obs_maps
+
+        # Monte Carlo average
+        mean_field = {
+            freq: {q: alm_sum / nsim for q, alm_sum in mf_sum[freq].items()}
+            for freq in freqs
+        }
+
+        print(f"\n[OK] Mean field computed with {nsim} simulations.")
+
+        return mean_field
 
 
     # ---------------------------------------------------------------
